@@ -1,0 +1,431 @@
+---
+title: "Informe Técnico y Hoja de Ruta para la Erradicación y Limpieza de Microbasurales"
+subtitle: "Cuencas Arroyo Colorado y Arroyo Las Viejas — Paraná, Entre Ríos"
+output:
+  word_document:
+    fig_caption: true
+  pdf_document:
+    latex_engine: xelatex
+    fig_caption: true
+header-includes:
+  - \usepackage[table]{xcolor}
+params:
+  archivo1: "form-1__arroyo-colorado.json"   # bitácora de tramos (Epicollect5)
+  archivo2: "branch-1__residuos.json"   # detalle georreferenciado de cada foco (rama)
+---
+
+<!--
+============================================================================
+ Este documento LEE los dos archivos nativos de Epicollect5 (Archivo1.json
+ y Archivo2.json) y CALCULA en código el Índice de Riesgo Socioambiental
+ (IRSA) de cada microbasural. No hay ningún valor de IRSA cargado a mano:
+ todo sale de los campos estructurados (tipo de residuo, roedores, presencia
+ de personas) y de minería de texto sobre el campo de observaciones.
+
+ PAQUETES REQUERIDOS (base):
+   install.packages(c("jsonlite","dplyr","tidyr","purrr","stringr",
+                       "ggplot2","kableExtra","sf","knitr"))
+ PAQUETES OPCIONALES (para el basemap real de OpenStreetMap):
+   install.packages(c("maptiles","terra","tidyterra","ggspatial","ggrepel"))
+   Si no están instalados, o no hay internet al knittear, el mapa cae
+   automáticamente a una versión esquemática con las mismas coordenadas
+   (ver el chunk `mapa`).
+============================================================================
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, warning = FALSE, message = FALSE,
+  fig.width = 7.2, fig.height = 5.0, dpi = 220
+)
+
+library(jsonlite)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(stringr)
+library(ggplot2)
+library(kableExtra)
+library(sf)
+library(knitr)
+
+# Formato de salida real ("latex", "docx" o "html"), usado para elegir el
+# motor de tablas correcto en cada chunk (kableExtra para PDF/HTML,
+# flextable para Word, que no soporta HTML/LaTeX crudo).
+out_fmt <- knitr::opts_knit$get("rmarkdown.pandoc.to")
+if (is.null(out_fmt)) out_fmt <- "html"
+if (out_fmt == "docx") library(flextable)
+
+# Reduce el padding/interlineado por defecto de flextable para que las
+# tablas de Word queden compactas (menos espacio en blanco por fila).
+compact_ft <- function(ft) {
+  ft %>%
+    padding(padding.top = 1, padding.bottom = 1, padding.left = 4, padding.right = 4, part = "all") %>%
+    line_spacing(space = 0.85, part = "all")
+}
+```
+
+```{r lectura-archivos}
+# ---------------------------------------------------------------------------
+# 1. LECTURA DE LOS ARCHIVOS NATIVOS
+# ---------------------------------------------------------------------------
+a1 <- fromJSON(params$archivo1, flatten = TRUE)$data
+a2 <- fromJSON(params$archivo2, flatten = TRUE)$data
+
+# Bitácora de tramos: nos quedamos solo con los puntos de control cuya
+# responsabilidad fue clasificada como "Residuos" (focos de microbasural)
+bitacora <- a1 %>%
+  filter(`7_Responsabilidad` == "Residuos") %>%
+  transmute(
+    ec5_uuid,
+    fecha      = `3_Fecha`,
+    hora       = `2_Hora`,
+    arroyo     = `6_Arroyo`,
+    tramo      = `5_Tramo`,
+    created_at = as.POSIXct(created_at, format = "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC")
+  )
+
+# Detalle de cada foco (rama / branch de Epicollect5)
+detalle <- a2 %>%
+  mutate(
+    tipos_vec = `10_Tipo_de_Residuos`,
+    tipos     = map_chr(tipos_vec, ~ paste(.x, collapse = ", ")),
+    n_tipos   = map_int(tipos_vec, length),
+    lat       = suppressWarnings(as.numeric(`13_Ubicacin_Residuos.latitude`)),
+    lon       = suppressWarnings(as.numeric(`13_Ubicacin_Residuos.longitude`)),
+    roedores  = `12_Presencia_de_roed`,
+    quema     = `11_Presencia_de_quem`,
+    obs       = coalesce(`18_Observacin`, ""),
+    obs_norm  = str_to_lower(obs),
+    creado    = as.POSIXct(created_at, format = "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC")
+  ) %>%
+  select(ec5_branch_owner_uuid, ec5_branch_uuid, creado, tipos, n_tipos,
+         lat, lon, roedores, quema, obs, obs_norm)
+
+# Cruce: cada foco de residuos (Archivo2) con su tramo/arroyo/fecha (Archivo1)
+sitios <- detalle %>%
+  left_join(bitacora, by = c("ec5_branch_owner_uuid" = "ec5_uuid")) %>%
+  arrange(creado) %>%
+  mutate(id = sprintf("MB-%02d", row_number())) %>%
+  relocate(id)
+```
+
+```{r calculo-irsa}
+# ---------------------------------------------------------------------------
+# 2. REGLA DE CLASIFICACIÓN — CÁLCULO DEL ÍNDICE IRSA (0-100)
+#    IRSA = Severidad(0-40) + Vulnerabilidad(0-30) + Recurrencia(0-15) +
+#           Accesibilidad invertida(0-15)
+#    Cada subíndice se calcula a partir de campos estructurados del
+#    formulario (tipo de residuo, roedores, presencia de personas) y de
+#    minería de texto sobre "18_Observacin" (palabras clave documentadas
+#    en la Sección 2 del informe).
+# ---------------------------------------------------------------------------
+
+calc_severidad <- function(tipos, n_tipos, obs_norm) {
+  base      <- pmin(n_tipos * 4, 16)                                    # nº de tipologías
+  peligroso <- if_else(str_detect(tipos, "PELIGR|PATOL"), 20, 0)        # peligrosos/patológicos
+  volumen   <- if_else(str_detect(obs_norm, "gran cantidad|tap[oó]n"), 4, 0)
+  pmin(base + peligroso + volumen, 40)
+}
+
+calc_vulnerabilidad <- function(roedores, quema, obs_norm) {
+  agua     <- 8                                                          # todos sobre curso de agua
+  roed_b   <- if_else(str_detect(str_to_upper(coalesce(roedores, "")), "^S"), 12, 0)
+  quema_b  <- if_else(str_detect(str_to_lower(coalesce(quema, "")), "^s"), 6, 0)
+  precario <- if_else(str_detect(obs_norm, "precari|vivienda"), 4, 0)
+  pmin(agua + roed_b + quema_b + precario, 30)
+}
+
+calc_recurrencia <- function(obs_norm) {
+  activo <- str_detect(obs_norm, "cae de la barranca|obstruy|tap[oó]n|descarga")
+  if_else(activo, 15, 5)
+}
+
+calc_acceso <- function(obs_norm) {
+  dificil <- str_detect(obs_norm, "barranca|pendiente|desbarrancamiento|talud|inestabil")
+  media   <- str_detect(obs_norm, "angosta|calle")
+  case_when(dificil ~ 15, media ~ 8, TRUE ~ 3)
+}
+
+sitios <- sitios %>%
+  mutate(
+    sev   = calc_severidad(tipos, n_tipos, obs_norm),
+    vul   = calc_vulnerabilidad(roedores, quema, obs_norm),
+    rec   = calc_recurrencia(obs_norm),
+    acc   = calc_acceso(obs_norm),
+    irsa  = sev + vul + rec + acc,
+    nivel = case_when(irsa >= 65 ~ "ALTO", irsa >= 40 ~ "MEDIO", TRUE ~ "BAJO"),
+    nivel = factor(nivel, levels = c("ALTO", "MEDIO", "BAJO"))
+  )
+
+col_nivel  <- c(ALTO = "#C0392B", MEDIO = "#D68910", BAJO = "#1E8449")
+icon_nivel <- c(ALTO = "\U0001F7E5", MEDIO = "\U0001F7E8", BAJO = "\U0001F7E9")
+
+alto_sites  <- sitios %>% filter(nivel == "ALTO")  %>% arrange(desc(irsa))
+medio_sites <- sitios %>% filter(nivel == "MEDIO") %>% arrange(desc(irsa))
+bajo_sites  <- sitios %>% filter(nivel == "BAJO")  %>% arrange(desc(irsa))
+
+total_sitios <- nrow(sitios)
+irsa_prom    <- round(mean(sitios$irsa))
+n_alto       <- nrow(alto_sites)
+n_medio      <- nrow(medio_sites)
+n_bajo       <- nrow(bajo_sites)
+n_peligrosos <- sum(str_detect(sitios$tipos, "PELIGR|PATOL"))
+n_sin_gps    <- sum(is.na(sitios$lat) | is.na(sitios$lon))
+```
+
+## 1. Resumen Ejecutivo
+
+- Se identificaron y georreferenciaron **`r total_sitios` focos de microbasurales** (calculados automáticamente cruzando `r params$archivo1` y `r params$archivo2`), sobre las cuencas de los arroyos Colorado y Las Viejas.
+- IRSA promedio del territorio: **`r irsa_prom`/100**. Zonas críticas (**ALTO**): **`r n_alto` sitios**; `r n_peligrosos` con residuos peligrosos/patológicos confirmados; `r n_sin_gps` sitio(s) sin coordenadas GPS válidas.
+- La hoja de ruta se estructura en 3 fases (0-4 semanas / 2-3 meses / 4+ meses), priorizando primero los `r n_alto` sitios de riesgo ALTO.
+
+## 2. Regla de Clasificación del Riesgo — Índice IRSA
+
+El IRSA se calcula **en código, a partir de los datos crudos**, como suma de 4 subíndices (0-100 en total):
+
+> **IRSA = Severidad (0-40) + Vulnerabilidad (0-30) + Recurrencia (0-15) + Accesibilidad invertida (0-15)**
+
+| Subíndice | Cómo se calcula desde los archivos nativos |
+|---|---|
+| **Severidad** | `4 pts` por cada tipología en `10_Tipo_de_Residuos` (máx. 16) + `20 pts` si incluye PELIGROSOS/PATOLÓGICO + `4 pts` si `18_Observacin` contiene "gran cantidad" o "tapón". |
+| **Vulnerabilidad** | `8 pts` base (proximidad al curso de agua) + `12 pts` si `12_Presencia_de_roed` = Sí + `6 pts` si `11_Presencia_de_quem` = Sí + `4 pts` si la observación menciona "precario/vivienda". |
+| **Recurrencia** | `15 pts` si la observación indica acumulación activa ("obstruye", "tapón", "cae de la barranca", "descarga"); `5 pts` en caso contrario. |
+| **Accesibilidad** | `15 pts` si la observación menciona barranca/pendiente/talud/inestabilidad; `8 pts` si menciona calle angosta; `3 pts` en caso contrario. |
+
+```{r regla-tabla}
+regla <- tibble::tribble(
+  ~Nivel,     ~IRSA,       ~`Regla de acción`,
+  "ALTO",  ">= 65", "Intervención obligatoria en Fase 1 (<= 4 semanas).",
+  "MEDIO", "40 – 64",   "Intervención programada en Fase 2 (Mes 2-3).",
+  "BAJO",  "< 40",      "Monitoreo preventivo en Fase 3 (Mes 4+)."
+)
+niveles_bg <- c(ALTO = "#F8D7DA", MEDIO = "#FCF3CF", BAJO = "#D5F5E3")
+
+if (out_fmt == "docx") {
+  flextable(regla) %>%
+    bg(part = "header", bg = "#2C3E50") %>%
+    color(part = "header", color = "white") %>%
+    bold(part = "header") %>%
+    bg(i = 1, bg = niveles_bg[["ALTO"]]) %>%
+    bg(i = 2, bg = niveles_bg[["MEDIO"]]) %>%
+    bg(i = 3, bg = niveles_bg[["BAJO"]]) %>%
+    align(j = 1:2, align = "center", part = "all") %>%
+    fontsize(size = 9, part = "all") %>%
+    compact_ft() %>%
+    autofit()
+} else {
+  fmt <- if (out_fmt == "latex") "latex" else "html"
+  kable(regla, align = c("c", "c", "l"), booktabs = TRUE, format = fmt) %>%
+    kable_styling(full_width = (fmt == "html"), font_size = 9,
+                  bootstrap_options = c("striped", "condensed"),
+                  latex_options = c("striped")) %>%
+    row_spec(0, bold = TRUE, color = "white", background = "#2C3E50") %>%
+    row_spec(1, background = niveles_bg[["ALTO"]]) %>%
+    row_spec(2, background = niveles_bg[["MEDIO"]]) %>%
+    row_spec(3, background = niveles_bg[["BAJO"]])
+}
+```
+
+```{r pagebreak-1, results='asis'}
+# Salto de página solo en PDF/LaTeX (en Word la paginación natural ya
+# queda compacta y un salto forzado deja huecos en blanco).
+if (out_fmt == "latex") cat("\n\\newpage\n")
+```
+
+## 3. Mapa de Riesgo Georreferenciado
+
+```{r mapa, fig.cap="Ubicación real (WGS84) de los sitios, coloreados por nivel de riesgo IRSA calculado."}
+sitios_sf <- sitios %>%
+  filter(!is.na(lat), !is.na(lon)) %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+
+tiene_ggrepel <- requireNamespace("ggrepel", quietly = TRUE)
+tiene_pkgs_osm <- tiene_ggrepel && all(vapply(
+  c("maptiles", "terra", "tidyterra", "ggspatial"),
+  requireNamespace, logical(1), quietly = TRUE
+))
+
+# Margen de encuadre alrededor de los puntos (en grados) para que ninguna
+# etiqueta quede cortada por el borde del gráfico
+rango_x <- range(sitios_sf$lon); rango_y <- range(sitios_sf$lat)
+margen_x <- diff(rango_x) * 0.18 + 0.001
+margen_y <- diff(rango_y) * 0.10 + 0.001
+xlim_mapa <- rango_x + c(-margen_x, margen_x)
+ylim_mapa <- rango_y + c(-margen_y, margen_y)
+
+mapa_obj <- NULL
+
+if (tiene_pkgs_osm) {
+  mapa_obj <- tryCatch({
+    library(maptiles); library(terra); library(tidyterra); library(ggspatial)
+
+    bbox_sf   <- st_buffer(st_as_sfc(st_bbox(sitios_sf)), dist = 0.003)
+    osm_tiles <- get_tiles(bbox_sf, provider = "OpenStreetMap", zoom = 15, crop = TRUE)
+
+    ggplot() +
+      geom_spatraster_rgb(data = osm_tiles) +
+      geom_sf(data = sitios_sf, aes(color = nivel, size = nivel), alpha = 0.95) +
+      ggrepel::geom_label_repel(
+        data = sitios_sf, aes(label = id, geometry = geometry),
+        stat = "sf_coordinates", size = 2.4, fontface = "bold",
+        label.size = 0, fill = scales::alpha("white", 0.78), seed = 7
+      ) +
+      scale_color_manual(values = col_nivel, name = "Nivel de riesgo") +
+      scale_size_manual(values = c(ALTO = 3.4, MEDIO = 2.6, BAJO = 2.1), guide = "none") +
+      annotation_scale(location = "bl", width_hint = 0.25) +
+      annotation_north_arrow(location = "tr", which_north = "true",
+                              style = north_arrow_fancy_orienteering(),
+                              height = unit(1, "cm"), width = unit(1, "cm"))
+  }, error = function(e) {
+    message("No se pudo descargar el basemap de OpenStreetMap (", conditionMessage(e), "). Se usa mapa esquemático.")
+    NULL
+  })
+}
+
+if (is.null(mapa_obj)) {
+  # ---- Mapa esquemático de respaldo (sin tiles reales) ----------------------
+  # Se usa cuando faltan los paquetes opcionales de mapas o no hay conexión a
+  # internet disponible al momento de knittear. Mismas coordenadas reales.
+  mapa_obj <- ggplot(sitios_sf) +
+    geom_sf(aes(color = nivel, size = nivel), alpha = 0.95) +
+    { if (tiene_ggrepel)
+        ggrepel::geom_text_repel(aes(label = id, geometry = geometry), stat = "sf_coordinates",
+                                  size = 2.5, fontface = "bold", seed = 7,
+                                  max.overlaps = 30, box.padding = 0.3)
+      else
+        geom_text(aes(label = id, geometry = geometry), stat = "sf_coordinates",
+                   size = 2.3, fontface = "bold", nudge_y = 0.0009, check_overlap = TRUE)
+    } +
+    coord_sf(xlim = xlim_mapa, ylim = ylim_mapa, expand = FALSE, clip = "off") +
+    scale_color_manual(values = col_nivel, name = "Nivel de riesgo") +
+    scale_size_manual(values = c(ALTO = 3.4, MEDIO = 2.6, BAJO = 2.1), guide = "none") +
+    labs(x = "Longitud (WGS84)", y = "Latitud (WGS84)") +
+    theme(panel.background = element_rect(fill = "#F1ECE1", color = NA),
+          panel.grid = element_line(color = "white"),
+          plot.margin = margin(t = 5, r = 14, b = 5, l = 5))
+}
+
+mapa_obj +
+  labs(title = "Mapa de riesgo socioambiental georreferenciado",
+       subtitle = "Cuencas Arroyo Colorado y Arroyo Las Viejas · Paraná, Entre Ríos",
+       caption = paste0("Fuente: ", params$archivo1, " + ", params$archivo2,
+                         " (cálculo propio). ", n_sin_gps, " sitio(s) sin GPS válido no graficado(s).")) +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom",
+        plot.title = element_text(face = "bold", size = 11),
+        plot.caption = element_text(size = 6.5, color = "grey40"))
+```
+
+## 4. Sitios Relevados — IRSA y Nivel de Riesgo
+
+```{r tabla-general, results='asis'}
+tabla_fmt <- sitios %>%
+  arrange(id) %>%
+  transmute(ID = id, Arroyo = arroyo, IRSA = irsa, Nivel = as.character(nivel))
+
+niveles_bg <- c(ALTO = "#F8D7DA", MEDIO = "#FCF3CF", BAJO = "#D5F5E3")
+
+nivel_bg <- function(tbl, kbl) {
+  for (i in seq_len(nrow(tbl))) {
+    kbl <- row_spec(kbl, i, background = niveles_bg[[tbl$Nivel[i]]])
+  }
+  kbl
+}
+
+if (out_fmt == "docx") {
+  # En Word: una sola tabla compacta con las 22 filas (flextable pagina
+  # automáticamente si no entra completa en una página).
+  ft <- flextable(tabla_fmt) %>%
+    bg(part = "header", bg = "#2C3E50") %>%
+    color(part = "header", color = "white") %>%
+    bold(part = "header") %>%
+    align(align = "center", part = "all") %>%
+    fontsize(size = 9, part = "all") %>%
+    compact_ft() %>%
+    autofit()
+  for (i in seq_len(nrow(tabla_fmt))) {
+    ft <- bg(ft, i = i, bg = niveles_bg[[tabla_fmt$Nivel[i]]])
+  }
+  ft
+} else if (out_fmt == "latex") {
+  # En LaTeX se usa longtable (permite salto de página dentro de la tabla,
+  # sin el problema de anidar floats dentro de minipage) con una sola
+  # columna de 22 filas.
+  kable(tabla_fmt, align = "c", row.names = FALSE, format = "latex",
+        booktabs = TRUE, longtable = TRUE) %>%
+    kable_styling(font_size = 9, latex_options = c("striped", "repeat_header")) %>%
+    row_spec(0, bold = TRUE, color = "white", background = "#2C3E50") %>%
+    nivel_bg(tabla_fmt, .)
+} else {
+  # En HTML se muestran dos tablas compactas lado a lado para ahorrar
+  # espacio vertical.
+  mitad <- ceiling(nrow(tabla_fmt) / 2)
+  izq <- tabla_fmt[1:mitad, ]
+  der <- tabla_fmt[(mitad + 1):nrow(tabla_fmt), ]
+
+  k_izq <- kable(izq, align = "c", row.names = FALSE, format = "html") %>%
+    kable_styling(font_size = 8, bootstrap_options = c("striped", "condensed")) %>%
+    row_spec(0, bold = TRUE, color = "white", background = "#2C3E50") %>%
+    nivel_bg(izq, .)
+  k_der <- kable(der, align = "c", row.names = FALSE, format = "html") %>%
+    kable_styling(font_size = 8, bootstrap_options = c("striped", "condensed")) %>%
+    row_spec(0, bold = TRUE, color = "white", background = "#2C3E50") %>%
+    nivel_bg(der, .)
+
+  kables(list(k_izq, k_der))
+}
+```
+
+## 5. Hoja de Ruta Priorizada
+
+### FASE 1 · Emergencia sanitaria (semana 1-4) — `r n_alto` sitios **ALTO**
+
+```{r fase1}
+fase1 <- alto_sites %>%
+  mutate(
+    accion = case_when(
+      str_detect(tipos, "PELIGR|PATOL") ~ "Retiro diferenciado de peligrosos/patológicos (EPP + disposición certificada); cartelería y cerramiento del punto ciego.",
+      acc >= 15                         ~ "Retiro total del volumen con cuadrilla + camión volcador; evaluación geotécnica previa del talud/barranca; cartelería.",
+      TRUE                              ~ "Retiro total del volumen con cuadrilla + camión volcador; cartelería y cerramiento del punto ciego."
+    )
+  ) %>%
+  select(ID = id, Zona = arroyo, IRSA = irsa, `Acción prioritaria` = accion)
+
+if (nrow(fase1) == 0) {
+  cat("_No se identificaron sitios en Fase 1 con la regla de clasificación vigente._")
+} else if (out_fmt == "docx") {
+  flextable(fase1) %>%
+    bg(part = "header", bg = "#2C3E50") %>%
+    color(part = "header", color = "white") %>%
+    bold(part = "header") %>%
+    align(j = 1:3, align = "center", part = "all") %>%
+    width(j = 4, width = 3.6) %>%
+    fontsize(size = 9, part = "all") %>%
+    compact_ft()
+} else {
+  fmt <- if (out_fmt == "latex") "latex" else "html"
+  kable(fase1, align = c("c", "c", "c", "l"), booktabs = TRUE, format = fmt) %>%
+    kable_styling(full_width = (fmt == "html"), font_size = 8,
+                  bootstrap_options = c("striped", "condensed"),
+                  latex_options = c("striped", "hold_position")) %>%
+    row_spec(0, bold = TRUE, color = "white", background = "#2C3E50") %>%
+    column_spec(4, width = "9cm")
+}
+```
+
+**FASE 2 · Mitigación programada (mes 2-3) — `r n_medio` sitios MEDIO:**
+`r paste0(medio_sites$id, " (", medio_sites$irsa, ")", collapse = ", ")`. Limpieza quincenal + contenedores diferenciados.
+
+**FASE 3 · Consolidación y monitoreo (mes 4+) — `r n_bajo` sitios BAJO:**
+`r paste0(bajo_sites$id, " (", bajo_sites$irsa, ")", collapse = ", ")`. Verificación de GPS y monitoreo mensual de reincidencia.
+
+## 6. Recomendaciones y KPIs de Seguimiento
+
+- Cartelería disuasoria y fiscalización vecinal en los sitios de mayor IRSA.
+- KPIs: reincidencia a 60 días < 15% · respuesta en sitios ALTO <= 7 días · IRSA promedio: bajar desde `r irsa_prom`/100.
+- Recolección diferenciada de poda/escombro y monitoreo de roedores.
+
+---
+
+*Nota metodológica — IRSA y niveles de riesgo se recalculan desde `r params$archivo1` y `r params$archivo2` en cada knit (sin datos a mano). El mapa usa OpenStreetMap si hay paquetes e internet disponibles; si no, mapa esquemático con las mismas coordenadas.*
